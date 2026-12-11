@@ -1,8 +1,7 @@
 name: Build and Deploy
 
-# Push to main: test + build + push the image (no deploy).
-# Deploy to the server only by hand (Actions -> Build and Deploy -> Run workflow), because it
-# replaces the running Python container `sfg-automation`.
+# Push to main: test, build + push the image, then deploy to the server
+# (replaces the container `sfg-automation`). workflow_dispatch re-runs it by hand.
 on:
   push:
     branches:
@@ -68,7 +67,6 @@ jobs:
   deploy:
     name: Deploy to Server
     needs: build-and-push
-    if: github.event_name == 'workflow_dispatch'
     runs-on: self-hosted
     steps:
       - name: Checkout latest code
