@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SFG Data Tables</title>
+<style>
+:root{
+  --bg:#f4f5f3; --surface:#fcfcfb; --line:#e4e4e0; --line2:#ededea;
+  --ink:#0b0b0b; --ink2:#52514e; --muted:#8a8a84; --accent:#2a78d6; --accent-bg:#eaf2fd;
+  --head:#f0f1ee;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141413; --surface:#1f1f1d; --line:#34342f; --line2:#2a2a27;
+  --ink:#f0efec; --ink2:#c3c2b7; --muted:#8f8f86; --accent:#3987e5; --accent-bg:#1c2c40;
+  --head:#262623;
+}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);display:flex;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;font-size:13px}
+/* sidebar */
+aside{width:250px;flex:0 0 250px;background:var(--surface);border-right:1px solid var(--line);
+  height:100vh;overflow:auto;padding:14px 10px}
+aside h1{font-size:14px;margin:4px 8px 2px;letter-spacing:-.01em}
+aside .gen{color:var(--muted);font-size:11px;margin:0 8px 12px}
+.tbtn{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;
+  text-align:left;background:none;border:0;color:var(--ink2);padding:7px 9px;border-radius:7px;
+  cursor:pointer;font-size:12.5px;font-family:inherit}
+.tbtn:hover{background:var(--line2)}
+.tbtn.on{background:var(--accent-bg);color:var(--accent);font-weight:600}
+.tbtn .n{color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.tbtn.on .n{color:var(--accent)}
+/* main */
+main{flex:1;height:100vh;display:flex;flex-direction:column;min-width:0}
+.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line)}
+.bar h2{font-size:16px;margin:0;letter-spacing:-.01em}
+.bar .meta{color:var(--muted);font-size:12px}
+.bar input{margin-left:auto;background:var(--surface);border:1px solid var(--line);color:var(--ink);
+  padding:7px 11px;border-radius:8px;font-size:12.5px;width:230px;font-family:inherit}
+.bar input::placeholder{color:var(--muted)}
+.tablewrap{flex:1;overflow:auto;padding:0 18px 18px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+thead th{position:sticky;top:0;background:var(--head);color:var(--ink2);text-align:left;
+  padding:8px 11px;font-size:11.5px;font-weight:600;white-space:nowrap;cursor:pointer;
+  border-bottom:1px solid var(--line);user-select:none}
+thead th:hover{color:var(--accent)}
+thead th .ar{opacity:.5;font-size:9px;margin-left:3px}
+tbody td{padding:7px 11px;border-bottom:1px solid var(--line2);white-space:nowrap;
+  max-width:360px;overflow:hidden;text-overflow:ellipsis}
+tbody tr:hover{background:var(--line2)}
+.foot{display:flex;align-items:center;gap:14px;padding:12px 18px;border-top:1px solid var(--line);color:var(--ink2)}
+.foot button{background:var(--surface);border:1px solid var(--line);color:var(--ink);
+  padding:6px 12px;border-radius:7px;cursor:pointer;font-family:inherit;font-size:12.5px}
+.foot button:disabled{opacity:.4;cursor:default}
+.empty{padding:40px 18px;color:var(--muted)}
+</style>
+</head>
+<body>
+<aside>
+  <h1>SFG Data Tables</h1>
+  <div class="gen" id="gen"></div>
+  <div id="list"></div>
+</aside>
+<main>
+  <div class="bar">
+    <h2 id="title">Select a table</h2>
+    <span class="meta" id="meta"></span>
+    <input id="search" placeholder="Search this table…" autocomplete="off">
+  </div>
+  <div class="tablewrap"><div id="grid"><div class="empty">Pick a table from the left.</div></div></div>
+  <div class="foot" id="foot" style="display:none">
+    <button id="prev">‹ Prev</button>
+    <span id="pageinfo"></span>
+    <button id="next">Next ›</button>
+    <span class="meta" id="shown"></span>
+  </div>
+</main>
+<script>
+const PAGE = 200;
+let rows=[], cols=[], filtered=[], page=0, sortCol=null, sortDir=1, curName="";
+
+// minimal CSV parser (handles quotes, commas, newlines in quoted fields)
+function parseCSV(text){
+  const out=[]; let row=[], val="", q=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){
+      if(c==='"'){ if(text[i+1]==='"'){val+='"';i++;} else q=false; }
+      else val+=c;
+    }else{
+      if(c==='"') q=true;
+      else if(c===','){ row.push(val); val=""; }
+      else if(c==='\n'){ row.push(val); out.push(row); row=[]; val=""; }
+      else if(c==='\r'){}
+      else val+=c;
+    }
+  }
+  if(val.length||row.length){ row.push(val); out.push(row); }
+  return out;
+}
+
+async function load(t, btn){
+  document.querySelectorAll('.tbtn').forEach(b=>b.classList.remove('on'));
+  btn.classList.add('on');
+  curName=t.name;
+  document.getElementById('title').textContent=t.name;
+  document.getElementById('meta').textContent='loading…';
+  const res=await fetch(t.file);
+  const data=parseCSV(await res.text());
+  cols=data[0]||[];
+  rows=data.slice(1).filter(r=>r.length===cols.length);
+  sortCol=null; sortDir=1;
+  document.getElementById('search').value="";
+  apply();
+  document.getElementById('meta').textContent=`${rows.length.toLocaleString()} rows · ${cols.length} cols`;
+}
+
+function apply(){
+  const q=document.getElementById('search').value.toLowerCase();
+  filtered = q ? rows.filter(r=>r.some(c=>c.toLowerCase().includes(q))) : rows.slice();
+  if(sortCol!=null){
+    const i=sortCol;
+    filtered.sort((a,b)=>{
+      const x=a[i]??"", y=b[i]??"";
+      const nx=parseFloat(x.replace(/,/g,"")), ny=parseFloat(y.replace(/,/g,""));
+      const bothNum=!isNaN(nx)&&!isNaN(ny)&&x!==""&&y!=="";
+      return (bothNum ? nx-ny : x.localeCompare(y)) * sortDir;
+    });
+  }
+  page=0; render();
+}
+
+function render(){
+  const g=document.getElementById('grid');
+  if(!cols.length){ g.innerHTML='<div class="empty">No data.</div>'; return; }
+  const start=page*PAGE, slice=filtered.slice(start, start+PAGE);
+  let h='<table><thead><tr>';
+  cols.forEach((c,i)=>{
+    const ar = sortCol===i ? (sortDir>0?'▲':'▼') : '';
+    h+=`<th data-i="${i}">${esc(c)}<span class="ar">${ar}</span></th>`;
+  });
+  h+='</tr></thead><tbody>';
+  for(const r of slice){ h+='<tr>'+r.map(c=>`<td title="${esc(c)}">${esc(c)}</td>`).join('')+'</tr>'; }
+  h+='</tbody></table>';
+  g.innerHTML = filtered.length ? h : '<div class="empty">No rows match.</div>';
+  g.querySelectorAll('th').forEach(th=>th.onclick=()=>{
+    const i=+th.dataset.i; if(sortCol===i) sortDir*=-1; else {sortCol=i; sortDir=1;} apply();
+  });
+  const pages=Math.max(1,Math.ceil(filtered.length/PAGE));
+  document.getElementById('foot').style.display = filtered.length>PAGE ? 'flex':'flex';
+  document.getElementById('pageinfo').textContent=`Page ${page+1} / ${pages}`;
+  document.getElementById('shown').textContent=`${filtered.length.toLocaleString()} rows${filtered.length!==rows.length?` (of ${rows.length.toLocaleString()})`:''}`;
+  document.getElementById('prev').disabled=page<=0;
+  document.getElementById('next').disabled=page>=pages-1;
+}
+function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
+
+document.getElementById('search').oninput=()=>apply();
+document.getElementById('prev').onclick=()=>{if(page>0){page--;render();}};
+document.getElementById('next').onclick=()=>{page++;render();};
+
+fetch('tables_manifest.json').then(r=>r.json()).then(m=>{
+  document.getElementById('gen').textContent='snapshot '+(m.generated||'');
+  const list=document.getElementById('list');
+  m.tables.forEach(t=>{
+    const b=document.createElement('button');
+    b.className='tbtn';
+    b.innerHTML=`<span>${esc(t.name)}</span><span class="n">${t.rows.toLocaleString()}</span>`;
+    b.onclick=()=>load(t,b);
+    list.appendChild(b);
+  });
+}).catch(e=>{document.getElementById('list').innerHTML='<div class="empty">manifest not found — run gen_tables.py and serve this folder.</div>';});
+</script>
+</body></html>

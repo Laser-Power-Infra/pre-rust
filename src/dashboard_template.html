@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SFG Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.5.0/dist/chart.umd.js"></script>
+<style>
+:root{
+  --bg:#f4f5f3; --surface:#fcfcfb; --line:#e4e4e0;
+  --ink:#0b0b0b; --ink2:#52514e; --muted:#8a8a84;
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100;
+  --s5:#e87ba4; --s6:#008300; --s7:#6250d6; --s8:#e34948;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#141413; --surface:#1f1f1d; --line:#34342f;
+  --ink:#f0efec; --ink2:#c3c2b7; --muted:#8f8f86;
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500;
+  --s5:#d55181; --s6:#0ca30c; --s7:#9085e9; --s8:#e66767;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;padding:28px 16px 60px}
+.wrap{max-width:1200px;margin:0 auto}
+header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:6px}
+h1{font-size:22px;font-weight:650;margin:0;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:13px}
+.note{color:var(--muted);font-size:12px;margin:10px 0 22px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:26px}
+.kpi{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:15px 16px}
+.kpi .v{font-size:25px;font-weight:680;letter-spacing:-.02em;line-height:1.1}
+.kpi .l{color:var(--ink2);font-size:12px;margin-top:5px}
+.kpi .h{color:var(--muted);font-size:11px;margin-top:2px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+@media(max-width:720px){.grid{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 16px 10px}
+.card h2{font-size:13.5px;font-weight:620;margin:0 0 2px}
+.card .cs{color:var(--muted);font-size:11.5px;margin:0 0 12px}
+.cwrap{position:relative;height:300px}
+.full{grid-column:1/-1}
+</style>
+</head>
+<body><div class="wrap">
+<header>
+  <h1>SFG Production &amp; Finance Dashboard</h1>
+  <div class="sub">laser-sfg.duckdns.org &middot; snapshot __GEN__</div>
+</header>
+<div class="note">Live snapshot of __INV__ invoices, __RM__ RM master items and __RATE__ rate records. All amounts in INR.</div>
+
+<div class="kpis" id="kpis"></div>
+
+<div class="grid">
+  <div class="card full"><h2>Outstanding receivables by party</h2><p class="cs">Top 10 parties by unpaid amount (&#8377; Cr)</p><div class="cwrap"><canvas id="party"></canvas></div></div>
+  <div class="card"><h2>Hedging request value by person</h2><p class="cs">Top 10 responsible persons (&#8377; Cr)</p><div class="cwrap"><canvas id="hedge"></canvas></div></div>
+  <div class="card"><h2>Stuck machines by reason</h2><p class="cs">__STUCK__ stuck MC lines</p><div class="cwrap"><canvas id="stuck"></canvas></div></div>
+  <div class="card"><h2>Dead stock by godown</h2><p class="cs">Top 10 godowns &middot; __DEAD__ dead-stock lines</p><div class="cwrap"><canvas id="deadgod"></canvas></div></div>
+  <div class="card"><h2>Roster by shift</h2><p class="cs">__ROSTER__ roster rows</p><div class="cwrap"><canvas id="shift"></canvas></div></div>
+  <div class="card"><h2>RM items by responsible person</h2><p class="cs">Top 10 of __RMITEMS__ RM master items</p><div class="cwrap"><canvas id="rm"></canvas></div></div>
+  <div class="card"><h2>Category capacity / day</h2><p class="cs">Top 10 categories</p><div class="cwrap"><canvas id="cap"></canvas></div></div>
+  <div class="card full"><h2>Production done &mdash; top machines</h2><p class="cs">Top 10 MCs by quantity done this month</p><div class="cwrap"><canvas id="prod"></canvas></div></div>
+</div>
+</div>
+<script>
+const DATA = __DATA__;
+const css = k => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
+const CAT = ['--s1','--s2','--s3','--s4','--s5','--s6','--s7','--s8'].map(css);
+const cr = v => '₹'+(v/1e7).toLocaleString('en-IN',{maximumFractionDigits:1})+' Cr';
+const K=DATA.kpis;
+
+const tiles=[
+  [cr(K.outstanding_total),'Outstanding receivables', K.open_invoices.toLocaleString('en-IN')+' open invoices'],
+  [cr(K.hedging_value),'Hedging request value', K.hedging_requests+' requests'],
+  [K.stuck_machines,'Stuck machines',''],
+  [K.dead_stock_lines,'Dead stock lines',''],
+  [K.rm_items,'RM master items',''],
+  [K.prod_done_total.toLocaleString('en-IN'),'Production done', K.prod_mcs+' machines'],
+  [K.roster_rows.toLocaleString('en-IN'),'Roster rows',''],
+  [K.rm_rate_records.toLocaleString('en-IN'),'RM rate records',''],
+];
+document.getElementById('kpis').innerHTML = tiles.map(t=>
+  `<div class="kpi"><div class="v">${t[0]}</div><div class="l">${t[1]}</div>${t[2]?`<div class="h">${t[2]}</div>`:''}</div>`).join('');
+
+Chart.defaults.font.family=getComputedStyle(document.body).fontFamily;
+Chart.defaults.color=css('--ink2');
+const grid=css('--line');
+
+function hbar(id,rows,opt){
+  opt=opt||{};
+  new Chart(document.getElementById(id),{type:'bar',
+    data:{labels:rows.map(r=>r.label),datasets:[{data:rows.map(r=>r.value),
+      backgroundColor:opt.hue||css('--s1'),borderRadius:4,borderSkipped:false,maxBarThickness:22}]},
+    options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{display:false},tooltip:{callbacks:{label:c=>opt.money?cr(c.parsed.x):c.parsed.x.toLocaleString('en-IN')}}},
+      scales:{x:{grid:{color:grid},ticks:{callback:v=>opt.money?'₹'+(v/1e7).toFixed(0)+'Cr':v}},
+              y:{grid:{display:false},ticks:{autoSkip:false,font:{size:11}}}}}});
+}
+function donut(id,rows){
+  new Chart(document.getElementById(id),{type:'doughnut',
+    data:{labels:rows.map(r=>r.label),datasets:[{data:rows.map(r=>r.value),
+      backgroundColor:CAT,borderColor:css('--surface'),borderWidth:2}]},
+    options:{responsive:true,maintainAspectRatio:false,cutout:'58%',
+      plugins:{legend:{position:'right',labels:{boxWidth:12,font:{size:11}}},
+        tooltip:{callbacks:{label:c=>`${c.label}: ${c.parsed.toLocaleString('en-IN')}`}}}}});
+}
+hbar('party',DATA.charts.outstanding_by_party,{money:true});
+hbar('hedge',DATA.charts.hedging_by_person,{money:true,hue:css('--s2')});
+hbar('stuck',DATA.charts.stuck_by_reason,{hue:css('--s8')});
+hbar('deadgod',DATA.charts.dead_by_godown,{hue:css('--s5')});
+donut('shift',DATA.charts.roster_by_shift);
+hbar('rm',DATA.charts.rm_by_person,{hue:css('--s3')});
+hbar('cap',DATA.charts.capacity_by_cat,{hue:css('--s4')});
+hbar('prod',DATA.charts.prod_top_mc,{hue:css('--s1')});
+</script>
+</body></html>

@@ -1,0 +1,10 @@
+.git
+.github
+target
+.env
+.env.*
+data
+*.log
+dashboard.html
+dashboard_data.json
+tables_manifest.json

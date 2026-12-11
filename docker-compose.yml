@@ -1,0 +1,28 @@
+services:
+  sfg-automation:
+    # build: .
+    image: ghcr.io/laser-power-infra/sfg-automation-rust:${APP_VERSION:-latest}
+    container_name: sfg-automation
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          # Was 2g for Python. Peak is roughly the largest single pulled JSON file plus ~20 MB;
+          # check `docker stats` during a sync and lower this further.
+          memory: 512m
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Kolkata
+    ports:
+      - "8090:8090"
+    init: true
+    restart: unless-stopped
+    # A sync in flight (up to 30 min) is cut short on restart; the next run reloads everything.
+    stop_grace_period: 30s
+    networks:
+      - infra
+
+networks:
+  infra:
+    external: true
