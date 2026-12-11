@@ -76,16 +76,6 @@ pub fn to_j(r: &RawValue) -> J {
     }
 }
 
-/// Python truthiness without materialising big lists/objects.
-pub fn truthy_raw(r: &RawValue) -> bool {
-    let t = r.get().trim();
-    match lead(r) {
-        b'[' | b'{' => t[1..].trim_start().len() > 1,
-        b'"' => t.len() > 2,
-        _ => truthy(&to_j(r)),
-    }
-}
-
 pub fn truthy(j: &J) -> bool {
     match j {
         J::Null => false,

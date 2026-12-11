@@ -10,6 +10,7 @@
 mod api;
 mod dash;
 mod env;
+mod jstream;
 mod load;
 mod pull;
 mod pyfmt;

@@ -66,6 +66,7 @@ async fn refresh(ctx: &mut Ctx) -> Result<(), ()> {
             "analyze.py" => dash::analyze(&ctx.root, &mut ctx.log).map(|d| data = d),
             _ => dash::build_dashboard(&ctx.root, &data, &mut ctx.log),
         };
+        trim();
         if let Err(e) = r {
             ctx.log.line(e);
             ctx.log.line(format!("\n{step} failed (exit 1); stopping."));
@@ -92,6 +93,20 @@ fn iso_utc_now() -> String {
     let frac = if us == 0 { String::new() } else { format!(".{us:06}") };
     format!("{}{frac}+00:00", now.format("%Y-%m-%dT%H:%M:%S"))
 }
+
+/// Hand freed heap back to the OS (glibc keeps it otherwise, so RSS stays at the peak).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: malloc_trim only releases free heap pages; no pointers are touched.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim() {}
 
 struct Release;
 impl Drop for Release {
@@ -127,12 +142,15 @@ pub async fn run_sfg_sync(root: PathBuf) -> Option<J> {
     let mut ctx = Ctx { root, token, http, log: Log::default() };
     let rc = if refresh(&mut ctx).await.is_ok() { 0 } else { 1 };
     let tail: Vec<String> = ctx.log.tail.iter().cloned().collect();
+    let mirrored = std::mem::take(&mut ctx.log.mirrored);
+    drop(ctx); // frees the HTTP client and its connection pool
+    trim();
     Some(J::Obj(vec![
         ("success".into(), J::Bool(rc == 0)), job(), ("startedAt".into(), started_at),
         ("elapsedMs".into(), J::Int(started.elapsed().as_millis().to_string())),
         ("steps".into(), J::Obj(vec![
             ("returncode".into(), J::Int(rc.to_string())),
-            ("mirrored".into(), J::Str(ctx.log.mirrored.clone())),
+            ("mirrored".into(), J::Str(mirrored)),
             ("tail".into(), J::Str(tail.join("\n"))),
         ])),
     ]))

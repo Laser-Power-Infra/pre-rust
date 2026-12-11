@@ -2,6 +2,7 @@
 //! Same endpoints, same read-only methods, same data/*.json files. Err = the Python script exited non-zero.
 
 use crate::env;
+use crate::jstream::{each_in, summarize, Sum};
 use crate::pyfmt::*;
 use crate::sync::Ctx;
 use std::fs;
@@ -20,12 +21,11 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String>
     req.send().await.and_then(|r| r.error_for_status()).map_err(es)
 }
 
-/// Stream the body to `path` (via a temp file, so a failed pull keeps the last good copy).
-async fn to_file(req: reqwest::RequestBuilder, path: &Path) -> Result<u64, String> {
+/// Stream the body to `tmp` chunk by chunk (removed again on failure).
+async fn download(req: reqwest::RequestBuilder, tmp: &Path) -> Result<u64, String> {
     let mut r = send(req).await?;
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     let res: Result<u64, String> = async {
-        let mut f = BufWriter::new(fs::File::create(&tmp).map_err(es)?);
+        let mut f = BufWriter::new(fs::File::create(tmp).map_err(es)?);
         let mut n = 0u64;
         while let Some(c) = r.chunk().await.map_err(es)? {
             f.write_all(&c).map_err(es)?;
@@ -35,13 +35,21 @@ async fn to_file(req: reqwest::RequestBuilder, path: &Path) -> Result<u64, Strin
         Ok(n)
     }
     .await;
-    match res {
-        Ok(n) => fs::rename(&tmp, path).map(|_| n).map_err(es),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
     }
+    res
+}
+
+fn tmp_of(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
+/// Stream the body to `path` (via a temp file, so a failed pull keeps the last good copy).
+async fn to_file(req: reqwest::RequestBuilder, path: &Path) -> Result<u64, String> {
+    let tmp = tmp_of(path);
+    let n = download(req, &tmp).await?;
+    fs::rename(&tmp, path).map(|_| n).map_err(es)
 }
 
 async fn body(req: reqwest::RequestBuilder) -> Result<bytes::Bytes, String> {
@@ -152,53 +160,65 @@ pub async fn pull_oracle(ctx: &mut Ctx) -> Result<(), String> {
             .header("x-auth-token", &ctx.token)
             .header("Content-Type", "application/json")
             .body(req_body);
-        let b = match body(req).await {
-            Ok(b) => b,
+        // Response goes to disk and is read back as a stream: never held whole in memory.
+        let tmp = out.join("oracle_response.tmp");
+        if let Err(e) = download(req, &tmp).await {
+            ctx.log.line(format!("SKIP {qs:<26} {}", take_chars(&e, 70)));
+            continue;
+        }
+        let res = write_oracle(&tmp, &out, &qid, &qs);
+        let _ = fs::remove_file(&tmp);
+        let (nrows, ncols) = match res {
+            Ok(v) => v,
             Err(e) => {
                 ctx.log.line(format!("SKIP {qs:<26} {}", take_chars(&e, 70)));
                 continue;
             }
         };
-        let Some(j) = std::str::from_utf8(&b).ok().and_then(parse).and_then(obj) else {
-            ctx.log.line(format!("SKIP {qs:<26} invalid JSON response"));
-            continue;
-        };
-        let nrows = match j.get("rows") {
-            None => 0,
-            Some(r) => match arr(r) {
-                Some(v) => v.len(),
-                None => {
-                    ctx.log.line(format!("SKIP {qs:<26} rows is not a list"));
-                    continue;
-                }
-            },
-        };
-        let ncols = j.get("columns").and_then(|c| arr(c)).map_or(0, |v| v.len());
-        let safe: String = qs.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let qid_json = dumps(&qid, None, false, PY);
-        let raw = |k: &str| j.get(k).map(|r| r.get());
-        let count = nrows.to_string();
-        let rec: [(&str, &str); 5] = [
-            ("query_id", &qid_json),
-            ("query_name", raw("query_name").unwrap_or(&qid_json)),
-            ("columns", raw("columns").unwrap_or("[]")),
-            ("rows", raw("rows").unwrap_or("[]")),
-            ("count", raw("count").unwrap_or(&count)),
-        ];
-        let write = || -> std::io::Result<()> {
-            let mut f = BufWriter::new(fs::File::create(out.join(format!("oracle_{safe}.json")))?);
-            f.write_all(b"{")?;
-            for (i, (k, v)) in rec.iter().enumerate() {
-                write!(f, "{}\"{k}\": {v}", if i > 0 { ", " } else { "" })?;
-            }
-            f.write_all(b"}")?;
-            f.flush()
-        };
-        write().map_err(es)?;
         ctx.log.line(format!("OK   {qs:<26} {nrows:>6} rows | {ncols} cols"));
     }
     ctx.log.line(format!("\nSaved to {}", out.display()));
     Ok(())
+}
+
+/// data/oracle_<id>.json = {query_id, query_name, columns, rows, count}, rows copied one at a time.
+fn write_oracle(tmp: &Path, out: &Path, qid: &J, qs: &str) -> Result<(usize, usize), String> {
+    let s = summarize(tmp).ok_or("invalid JSON response")?;
+    if !matches!(s, Sum::Obj { .. }) {
+        return Err("response is not an object".into());
+    }
+    let nrows = match s.field("rows") {
+        None => 0,
+        Some(Sum::List { len, .. }) => *len,
+        Some(_) => return Err("rows is not a list".into()),
+    };
+    let dump = |j: &J| dumps(j, None, false, PY);
+    let as_j = |v: &Sum| match v {
+        Sum::List { items, .. } => J::Arr(items.clone()),
+        other => other.scalar(),
+    };
+    let ncols = match s.field("columns") {
+        Some(Sum::List { len, .. }) => *len,
+        _ => 0,
+    };
+    let qid_json = dump(qid);
+    let name = s.field("query_name").map(|v| dump(&as_j(v))).unwrap_or_else(|| qid_json.clone());
+    let cols = s.field("columns").map(|v| dump(&as_j(v))).unwrap_or_else(|| "[]".into());
+    let count = s.field("count").map(|v| dump(&as_j(v))).unwrap_or_else(|| nrows.to_string());
+    let safe: String = qs.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let mut f = BufWriter::new(fs::File::create(out.join(format!("oracle_{safe}.json"))).map_err(es)?);
+    write!(f, "{{\"query_id\": {qid_json}, \"query_name\": {name}, \"columns\": {cols}, \"rows\": [").map_err(es)?;
+    let mut first = true;
+    each_in(tmp, &["rows"], |r| {
+        if !first {
+            f.write_all(b", ").map_err(es)?;
+        }
+        first = false;
+        f.write_all(r.get().as_bytes()).map_err(es)
+    })?;
+    write!(f, "], \"count\": {count}}}").map_err(es)?;
+    f.flush().map_err(es)?;
+    Ok((nrows, ncols))
 }
 
 const VARIANTS: [(&str, &[(&str, &str)]); 5] = [
@@ -246,30 +266,35 @@ pub async fn pull_input(ctx: &mut Ctx) -> Result<(), String> {
     let out = data_dir(ctx);
     for (action, fname) in ACTIONS {
         let req = ctx.http.get(format!("{BASE}/input-api")).query(&[("action", action)]).header("x-auth-token", &ctx.token);
-        let b = match body(req).await.and_then(|b| parse(utf8(&b)?).map(|_| ()).ok_or("invalid JSON".to_string()).map(|_| b)) {
-            Ok(b) => b,
-            Err(e) => {
-                ctx.log.line(format!("SKIP input-api {action}: {e}"));
-                continue;
-            }
-        };
-        let j = parse(utf8(&b)?).unwrap();
-        let o = obj(j);
-        if let Some(o) = &o {
-            if o.get("status").map(|s| to_j(s)) == Some(J::Str("error".into())) {
-                let msg = o.get("message").map(|m| to_j(m)).unwrap_or(J::Null);
-                ctx.log.line(format!("GATED input-api {action}: {}  (need super-admin token)", py_str(&msg)));
-                continue;
-            }
+        let dest = out.join(fname);
+        let tmp = tmp_of(&dest);
+        if let Err(e) = download(req, &tmp).await {
+            ctx.log.line(format!("SKIP input-api {action}: {e}"));
+            continue;
         }
-        fs::write(out.join(fname), &b).map_err(es)?;
-        let Some(o) = o else { return Err(format!("AttributeError: input-api {action} response is not an object")) };
+        let Some(j) = summarize(&tmp) else {
+            let _ = fs::remove_file(&tmp);
+            ctx.log.line(format!("SKIP input-api {action}: invalid JSON"));
+            continue;
+        };
+        if j.field("status").map(Sum::scalar) == Some(J::Str("error".into())) {
+            let _ = fs::remove_file(&tmp);
+            let msg = j.field("message").map(Sum::scalar).unwrap_or(J::Null);
+            ctx.log.line(format!("GATED input-api {action}: {}  (need super-admin token)", py_str(&msg)));
+            continue;
+        }
+        fs::rename(&tmp, &dest).map_err(es)?;
+        if !matches!(j, Sum::Obj { .. }) {
+            return Err(format!("AttributeError: input-api {action} response is not an object"));
+        }
         let n = ["records", "users", "rows"]
             .iter()
-            .filter_map(|k| o.get(*k).copied())
-            .find(|r| truthy_raw(r))
-            .and_then(arr)
-            .map_or(0, |v| v.len());
+            .filter_map(|k| j.field(k))
+            .find(|v| v.truthy())
+            .map_or(0, |v| match v {
+                Sum::List { len, .. } | Sum::Obj { len, .. } => *len,
+                _ => 0,
+            });
         ctx.log.line(format!("OK   input-api {action:<22} {} rows -> data/{fname}", commas(n)));
     }
     Ok(())
@@ -297,20 +322,15 @@ pub async fn pull_requests(ctx: &mut Ctx) -> Result<(), String> {
     let out = data_dir(ctx);
     for p in REQ_PATHS {
         let name = p.trim_matches('/').replace('/', "_");
-        let b = match body(ctx.http.get(format!("{BASE}{p}")).header("x-auth-token", &ctx.token)).await {
-            Ok(b) => b,
-            Err(e) => {
-                ctx.log.line(format!("SKIP {p}: {e}"));
-                continue;
-            }
+        let dest = out.join(format!("{name}.json"));
+        if let Err(e) = to_file(ctx.http.get(format!("{BASE}{p}")).header("x-auth-token", &ctx.token), &dest).await {
+            ctx.log.line(format!("SKIP {p}: {e}"));
+            continue;
+        }
+        let n = match summarize(&dest).as_ref().and_then(|s| s.field("rows")) {
+            Some(Sum::List { len, .. }) => *len,
+            _ => 0,
         };
-        fs::write(out.join(format!("{name}.json")), &b).map_err(es)?;
-        let n = std::str::from_utf8(&b)
-            .ok()
-            .and_then(parse)
-            .and_then(obj)
-            .and_then(|o| o.get("rows").copied().and_then(arr).map(|v| v.len()))
-            .unwrap_or(0);
         ctx.log.line(format!("OK   {p:<22} {n} rows -> data/{name}.json"));
     }
     Ok(())
@@ -447,4 +467,21 @@ pub async fn pull_transporters(ctx: &mut Ctx) -> Result<(), String> {
         "OK   tab '{title}': {n} transporters ({named} named), {with_pan} with PAN -> data/transporter_master.json"
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oracle_record_matches_python_shape() {
+        let d = std::env::temp_dir().join("pre_rust_oracle_test");
+        let _ = fs::create_dir_all(&d);
+        let tmp = d.join("resp.tmp");
+        fs::write(&tmp, r#"{"query_name": "Q ₹", "columns": ["A", "B"], "rows": [{"A": 1, "B": "x"}, [2, null]], "extra": {"big": [1, 2, 3]}}"#).unwrap();
+        let (n, c) = write_oracle(&tmp, &d, &J::Str("Q/1".into()), "Q/1").unwrap();
+        assert_eq!((n, c), (2, 2));
+        let got = fs::read_to_string(d.join("oracle_Q_1.json")).unwrap();
+        assert_eq!(got, r#"{"query_id": "Q/1", "query_name": "Q ₹", "columns": ["A", "B"], "rows": [{"A": 1, "B": "x"}, [2, null]], "count": 2}"#);
+        let _ = fs::remove_dir_all(&d);
+    }
 }

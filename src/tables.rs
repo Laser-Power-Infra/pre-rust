@@ -1,6 +1,7 @@
 //! gen_tables.py: every data/*.json -> data/<stem>.csv + tables_manifest.json.
-//! One file is open at a time and rows are written as they are read.
+//! Files are streamed: only one row is in memory at a time (each file is read 2-3 times).
 
+use crate::jstream::{each_entry_in, each_in, summarize, Sum};
 use crate::pyfmt::*;
 use crate::sync::Log;
 use serde_json::value::RawValue;
@@ -58,25 +59,20 @@ const PPT: [(&str, &[&str], &str); 6] = [
     ("anoms", &["month", "fg_item", "rm_item"], "PPT Anomalies"),
 ];
 
-fn rows_list(v: &RawValue) -> Option<Vec<&RawValue>> {
-    arr(v).filter(|a| a.first().is_some_and(|r| is_obj(r)))
-}
-
-/// Find the main list-of-dicts inside any of our JSON shapes.
-fn best_rows(j: &RawValue) -> Option<Vec<&RawValue>> {
-    if let Some(a) = arr(j) {
-        return a.first().is_some_and(|r| is_obj(r)).then_some(a);
+/// Key path to the main list-of-dicts in any of our JSON shapes (gen_tables' best_rows).
+fn best_rows(s: &Sum) -> Option<Vec<&'static str>> {
+    if let Sum::List { .. } = s {
+        return s.rows_list().then(Vec::new);
     }
-    let o = obj(j)?;
     for k in KEYS {
-        let Some(&v) = o.get(k) else { continue };
-        if let Some(a) = rows_list(v) {
-            return Some(a);
+        let Some(v) = s.field(k) else { continue };
+        if v.rows_list() {
+            return Some(vec![k]);
         }
-        if let Some(o2) = obj(v) {
+        if let Sum::Obj { .. } = v {
             for k2 in KEYS {
-                if let Some(a) = o2.get(k2).and_then(|v2| rows_list(v2)) {
-                    return Some(a);
+                if v.field(k2).is_some_and(Sum::rows_list) {
+                    return Some(vec![k, k2]);
                 }
             }
         }
@@ -109,38 +105,39 @@ pub fn gen_tables(root: &Path, log: &mut Log) -> Result<Vec<Entry>, String> {
     let mut man = Vec::new();
     for fname in &files {
         let stem = &fname[..fname.len() - 5];
-        let Ok(text) = fs::read_to_string(d.join(fname)) else { continue };
-        let Some(j) = parse(&text) else { continue };
+        let src = d.join(fname);
+        let Some(s) = summarize(&src) else { continue }; // unreadable / invalid JSON: skip
         let csv_name = format!("{stem}.csv");
-        let o = obj(j);
+        let is_obj = matches!(s, Sum::Obj { .. });
 
         // columns+rows shape (Oracle queries and /feed): rows are dicts keyed by column, or lists.
-        if let Some(o) = o.as_ref().filter(|o| {
-            (stem.starts_with("oracle_") || stem.starts_with("feed")) && o.get("columns").is_some_and(|c| arr(c).is_some())
-        }) {
-            let cols: Vec<J> = arr(o["columns"]).unwrap().into_iter().map(to_j).collect();
+        if let (true, Some(Sum::List { items: cols, .. })) = (
+            is_obj && (stem.starts_with("oracle_") || stem.starts_with("feed")),
+            s.field("columns"),
+        ) {
             let header: Vec<String> = cols.iter().map(csv_cell).collect();
-            let rws = match o.get("rows") {
-                None => Vec::new(),
-                Some(r) => arr(r).ok_or(format!("TypeError: {fname} rows is not a list"))?,
+            let nrows = match s.field("rows") {
+                None => 0,
+                Some(Sum::List { len, .. }) => *len,
+                Some(_) => return Err(format!("TypeError: {fname} rows is not a list")),
             };
             let mut w = create(&d.join(&csv_name))?;
             csv_row(&mut w, &header).map_err(es)?;
-            for r in &rws {
-                let fields = match obj(r) {
+            each_in(&src, &["rows"], |r| {
+                let fields = match obj(&r) {
                     Some(ro) => cols
                         .iter()
                         .map(|c| match c {
-                            J::Str(s) => ro.get(s).map(|v| csv_cell(&to_j(v))).unwrap_or_default(),
+                            J::Str(k) => ro.get(k).map(|v| csv_cell(&to_j(v))).unwrap_or_default(),
                             _ => String::new(),
                         })
                         .collect(),
-                    None => iter_cells(r)?,
+                    None => iter_cells(&r)?,
                 };
-                csv_row(&mut w, &fields).map_err(es)?;
-            }
+                csv_row(&mut w, &fields).map_err(es)
+            })?;
             w.flush().map_err(es)?;
-            let field = |k: &str| o.get(k).map(|v| to_j(v)).unwrap_or(J::Null);
+            let field = |k: &str| s.field(k).map(Sum::scalar).unwrap_or(J::Null);
             let name = if stem.starts_with("oracle_") {
                 let q = field("query_name");
                 format!("Oracle: {}", py_str(&if truthy(&q) { q } else { J::Str(stem.replace("oracle_", "")) }))
@@ -150,86 +147,92 @@ pub fn gen_tables(root: &Path, log: &mut Log) -> Result<Vec<Entry>, String> {
                 let t = field("tab");
                 format!("Feed: {}", py_str(&if truthy(&t) { t } else { J::Str(title(&stem.replace("feed_", "").replace('_', " "))) }))
             };
-            man.push(Entry { file: csv_name, name, rows: rws.len(), cols: cols.len(), header });
+            man.push(Entry { file: csv_name, name, rows: nrows, cols: cols.len(), header });
             continue;
         }
 
         // /ppt/data: many analytics sections of HEADERLESS row-lists, one CSV each.
         if stem == "ppt_data" {
-            let o = o.ok_or("AttributeError: ppt_data.json is not an object")?;
+            if !is_obj {
+                return Err("AttributeError: ppt_data.json is not an object".into());
+            }
             for (sec, labels, ttl) in PPT {
-                let Some(&rr) = o.get(sec).filter(|r| truthy_raw(r)) else { continue };
-                let rws = arr(rr).ok_or(format!("TypeError: ppt_data.{sec} is not a list"))?;
+                let nrows = match s.field(sec) {
+                    Some(v) if !v.truthy() => continue,
+                    None => continue,
+                    Some(Sum::List { len, .. }) => *len,
+                    Some(_) => return Err(format!("TypeError: ppt_data.{sec} is not a list")),
+                };
                 let mut width = 0;
-                for r in &rws {
-                    width = width.max(iter_cells(r)?.len());
-                }
+                each_in(&src, &[sec], |r| {
+                    width = width.max(iter_cells(&r)?.len());
+                    Ok(())
+                })?;
                 let mut hdr: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
                 hdr.extend((labels.len()..width).map(|i| format!("c{i}")));
                 let cn = format!("ppt_{sec}.csv");
                 let mut w = create(&d.join(&cn))?;
                 csv_row(&mut w, &hdr).map_err(es)?;
-                for r in &rws {
-                    csv_row(&mut w, &iter_cells(r)?).map_err(es)?;
-                }
+                each_in(&src, &[sec], |r| csv_row(&mut w, &iter_cells(&r)?).map_err(es))?;
                 w.flush().map_err(es)?;
-                man.push(Entry { file: cn, name: ttl.into(), rows: rws.len(), cols: width, header: hdr });
+                man.push(Entry { file: cn, name: ttl.into(), rows: nrows, cols: width, header: hdr });
             }
-            if let Some(&items) = o.get("items").filter(|r| truthy_raw(r)) {
-                let items = obj(items).ok_or("AttributeError: ppt_data.items is not a dict")?;
+            if let Some(items) = s.field("items").filter(|v| v.truthy()) {
+                let Sum::Obj { len, .. } = items else { return Err("AttributeError: ppt_data.items is not a dict".into()) };
                 let hdr: Vec<String> = ["item_code", "name", "type", "category", "subcategory", "uom", "stock_uom"]
                     .iter().map(|s| s.to_string()).collect();
                 let mut w = create(&d.join("ppt_items.csv"))?;
                 csv_row(&mut w, &hdr).map_err(es)?;
-                for (code, v) in &items {
-                    let mut row = vec![code.clone()];
-                    row.extend(iter_cells(v)?.into_iter().take(6));
-                    csv_row(&mut w, &row).map_err(es)?;
-                }
+                each_entry_in(&src, &["items"], |code, v| {
+                    let mut row = vec![code];
+                    row.extend(iter_cells(&v)?.into_iter().take(6));
+                    csv_row(&mut w, &row).map_err(es)
+                })?;
                 w.flush().map_err(es)?;
-                man.push(Entry { file: "ppt_items.csv".into(), name: "PPT Item Master".into(), rows: items.len(), cols: 7, header: hdr });
+                man.push(Entry { file: "ppt_items.csv".into(), name: "PPT Item Master".into(), rows: *len, cols: 7, header: hdr });
             }
-            if let Some(&metal) = o.get("metal").filter(|r| truthy_raw(r)) {
-                let metal = obj(metal).ok_or("AttributeError: ppt_data.metal is not a dict")?;
+            if let Some(metal) = s.field("metal").filter(|v| v.truthy()) {
+                let Sum::Obj { len, .. } = metal else { return Err("AttributeError: ppt_data.metal is not a dict".into()) };
                 let hdr = vec!["item_code".to_string(), "metal".to_string()];
                 let mut w = create(&d.join("ppt_metal.csv"))?;
                 csv_row(&mut w, &hdr).map_err(es)?;
-                for (code, m) in &metal {
-                    csv_row(&mut w, &[code.clone(), csv_cell(&to_j(m))]).map_err(es)?;
-                }
+                each_entry_in(&src, &["metal"], |code, m| csv_row(&mut w, &[code, csv_cell(&to_j(&m))]).map_err(es))?;
                 w.flush().map_err(es)?;
-                man.push(Entry { file: "ppt_metal.csv".into(), name: "PPT Metal Map".into(), rows: metal.len(), cols: 2, header: hdr });
+                man.push(Entry { file: "ppt_metal.csv".into(), name: "PPT Metal Map".into(), rows: *len, cols: 2, header: hdr });
             }
             continue;
         }
 
-        let Some(rows) = best_rows(j) else { continue }; // config/scalar endpoints: skip
-        // Column order: first row's keys, then extras in first-seen order.
+        let Some(path) = best_rows(&s) else { continue }; // config/scalar endpoints: skip
+        // Pass 1: column union. First row's keys, then extras in first-seen order.
         // (Python used set order for the extras, which changed run to run.)
-        let mut cols: Vec<String> = obj(rows[0]).unwrap().into_keys().collect();
-        let mut seen: HashSet<String> = cols.iter().cloned().collect();
-        for r in &rows {
-            let ro = obj(r).ok_or(format!("AttributeError: {fname} has a row that is not a dict"))?;
+        let (mut cols, mut seen, mut nrows) = (Vec::<String>::new(), HashSet::<String>::new(), 0usize);
+        each_in(&src, &path, |r| {
+            let ro = obj(&r).ok_or(format!("AttributeError: {fname} has a row that is not a dict"))?;
             for k in ro.into_keys() {
                 if seen.insert(k.clone()) {
                     cols.push(k);
                 }
             }
-        }
+            nrows += 1;
+            Ok(())
+        })?;
+        drop(seen);
+        // Pass 2: write rows.
         let mut w = create(&d.join(&csv_name))?;
         csv_row(&mut w, &cols).map_err(es)?;
-        for r in &rows {
-            let ro = obj(r).unwrap();
+        each_in(&src, &path, |r| {
+            let ro = obj(&r).unwrap_or_default();
             let fields: Vec<String> = cols.iter().map(|c| ro.get(c).map(|v| csv_cell(&to_j(v))).unwrap_or_default()).collect();
-            csv_row(&mut w, &fields).map_err(es)?;
-        }
+            csv_row(&mut w, &fields).map_err(es)
+        })?;
         w.flush().map_err(es)?;
         let name = NAMES
             .iter()
             .find(|(k, _)| *k == stem)
             .map(|(_, v)| v.to_string())
             .unwrap_or_else(|| title(&stem.replace('_', " ").replace('-', " ")));
-        man.push(Entry { file: csv_name, name, rows: rows.len(), cols: cols.len(), header: cols });
+        man.push(Entry { file: csv_name, name, rows: nrows, cols: cols.len(), header: cols });
     }
 
     man.sort_by(|a, b| b.rows.cmp(&a.rows)); // stable, like Python's sort

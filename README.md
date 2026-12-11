@@ -20,8 +20,9 @@ gives the same results:
 
 ## Why it uses less memory
 - One process on one thread. Python started 12 interpreter processes for every sync.
-- Each JSON file is read as borrowed slices of its text, not a full object tree. It is written
-  row by row to CSV and streamed into Postgres `COPY`.
+- JSON is never held whole: responses stream to disk, files are parsed as a stream (one row in
+  memory at a time), written row by row to CSV and streamed into Postgres `COPY`.
+- After each step freed memory is returned to the OS (`malloc_trim`), so idle RSS drops back.
 - `GET /{table}` streams rows from Postgres to the client instead of building the whole page
   in memory.
 
@@ -36,7 +37,7 @@ Run it from the folder that holds `audit-report.csv` and `.env`.
 
 ## Docker
 `docker compose up -d`. It uses the same container name (`sfg-automation`) and port, so
-Ofelia's `sfg-sync.sh` and other services need no change. Memory limit: 512m (it was 2g).
+Ofelia's `sfg-sync.sh` and other services need no change. Memory limit: 128m (it was 2g).
 
 ## Known differences from Python
 - In CSVs, columns that appear only in later rows now come in first-seen order. Python's

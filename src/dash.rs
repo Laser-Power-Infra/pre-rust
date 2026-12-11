@@ -1,28 +1,28 @@
 //! analyze.py + build_dashboard.py: KPIs/top-N -> dashboard_data.json -> dashboard.html.
 
+use crate::jstream::{each_in, summarize, Sum};
 use crate::pyfmt::*;
 use crate::sync::Log;
-use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 const TEMPLATE: &str = include_str!("dashboard_template.html");
 
-fn load(root: &Path, name: &str) -> Option<String> {
-    fs::read_to_string(root.join("data").join(name)).ok()
-}
-
-/// Walk nested keys; [] if the file is missing or the shape changed.
-fn dig<'a>(text: &'a Option<String>, keys: &[&str]) -> Vec<&'a RawValue> {
-    let Some(mut j) = text.as_deref().and_then(parse) else { return vec![] };
-    for k in keys {
-        match obj(j).and_then(|o| o.get(*k).copied()) {
-            Some(v) => j = v,
-            None => return vec![],
-        }
+/// Python's dig/rows: call `f` for each item of the list at `keys` in data/<name>;
+/// nothing if the file is missing, not valid JSON, or the shape changed. Streams one row at a time.
+fn each_row(root: &Path, name: &str, keys: &[&str], mut f: impl FnMut(&Obj)) -> usize {
+    let p = root.join("data").join(name);
+    if summarize(&p).is_none() {
+        return 0;
     }
-    arr(j).unwrap_or_default()
+    let mut n = 0;
+    let _ = each_in(&p, keys, |r| {
+        n += 1;
+        f(&obj(&r).unwrap_or_default());
+        Ok(())
+    });
+    n
 }
 
 fn field(o: &Obj, k: &str) -> J {
@@ -89,10 +89,6 @@ fn top_sums(t: Tally, n: usize) -> J {
     )
 }
 
-fn rows_of<'a>(text: &'a Option<String>) -> Vec<&'a RawValue> {
-    dig(text, &["rows"])
-}
-
 pub fn analyze(root: &Path, log: &mut Log) -> Result<J, String> {
     let mut kpis: Vec<(String, J)> = Vec::new();
     let mut charts: Vec<(String, J)> = Vec::new();
@@ -100,127 +96,103 @@ pub fn analyze(root: &Path, log: &mut Log) -> Result<J, String> {
 
     // --- Receivables (workongrid): outstanding_amount per party ---
     {
-        let t = load(root, "workongrid-data.json");
-        let wog = dig(&t, &["data", "data"]);
         let (mut by_party, mut total_out, mut open_inv) = (Tally::default(), 0.0, 0);
-        for r in &wog {
-            let o = obj(r).unwrap_or_default();
-            let amt = fnum(&field(&o, "outstanding_amount"));
+        let n = each_row(root, "workongrid-data.json", &["data", "data"], |o| {
+            let amt = fnum(&field(o, "outstanding_amount"));
             if amt != 0.0 {
                 total_out += amt;
                 open_inv += 1;
-                by_party.add(strip(or_dash(field(&o, "party_name"))), amt);
+                by_party.add(strip(or_dash(field(o, "party_name"))), amt);
             }
-        }
+        });
         kpis.push(("outstanding_total".into(), round0(total_out)));
         kpis.push(("open_invoices".into(), int(open_inv)));
-        kpis.push(("invoices_total".into(), int(wog.len())));
+        kpis.push(("invoices_total".into(), int(n)));
         charts.push(("outstanding_by_party".into(), top_sums(by_party, 10)));
     }
     // --- Hedging requests: value (rate) by responsible person ---
     {
-        let t = load(root, "hedging-requests.json");
-        let hreq = dig(&t, &["data"]);
         let (mut by_emp, mut rates) = (Tally::default(), Vec::new());
-        for r in &hreq {
-            let o = obj(r).unwrap_or_default();
-            let rate = fnum(&field(&o, "rate"));
+        let n = each_row(root, "hedging-requests.json", &["data"], |o| {
+            let rate = fnum(&field(o, "rate"));
             rates.push(rate);
-            by_emp.add(strip(or_dash(field(&o, "emp_name"))), rate);
-        }
-        kpis.push(("hedging_requests".into(), int(hreq.len())));
+            by_emp.add(strip(or_dash(field(o, "emp_name"))), rate);
+        });
+        kpis.push(("hedging_requests".into(), int(n)));
         kpis.push(("hedging_value".into(), round0(py_sum(rates))));
         charts.push(("hedging_by_person".into(), top_sums(by_emp, 10)));
     }
     // --- Dead stock: by stock_type & top godowns ---
     {
-        let t = load(root, "dead-stock-api.json");
-        let dead = dig(&t, &["items"]);
         let (mut by_type, mut by_godown) = (Tally::default(), Tally::default());
-        for d in &dead {
-            let o = obj(d).unwrap_or_default();
-            by_type.add(or_dash(field(&o, "stock_type")), 1.0);
-            by_godown.add(or_dash(field(&o, "godown_code")), 1.0);
-        }
-        kpis.push(("dead_stock_lines".into(), int(dead.len())));
+        let n = each_row(root, "dead-stock-api.json", &["items"], |o| {
+            by_type.add(or_dash(field(o, "stock_type")), 1.0);
+            by_godown.add(or_dash(field(o, "godown_code")), 1.0);
+        });
+        kpis.push(("dead_stock_lines".into(), int(n)));
         charts.push(("dead_by_type".into(), topn(by_type, 6)));
         charts.push(("dead_by_godown".into(), topn(by_godown, 10)));
     }
     // --- Stuck machines: by reason ---
     {
-        let t = load(root, "mc-stuck-list.json");
-        let stuck = rows_of(&t);
         let mut by_reason = Tally::default();
-        for s in &stuck {
-            let o = obj(s).unwrap_or_default();
-            let reason = py_str(&strip(or_dash(field(&o, "stuck_reason"))));
+        let n = each_row(root, "mc-stuck-list.json", &["rows"], |o| {
+            let reason = py_str(&strip(or_dash(field(o, "stuck_reason"))));
             by_reason.add(J::Str(take_chars(&reason, 40)), 1.0);
-        }
-        kpis.push(("stuck_machines".into(), int(stuck.len())));
+        });
+        kpis.push(("stuck_machines".into(), int(n)));
         charts.push(("stuck_by_reason".into(), topn(by_reason, 8)));
     }
     // --- RM master: items per responsible person ---
     {
-        let t = load(root, "rm-rank-master.json");
-        let rm = rows_of(&t);
         let mut by_person = Tally::default();
-        for r in &rm {
-            let o = obj(r).unwrap_or_default();
-            by_person.add(strip(or_dash(field(&o, "responsible_person"))), 1.0);
-        }
-        kpis.push(("rm_items".into(), int(rm.len())));
+        let n = each_row(root, "rm-rank-master.json", &["rows"], |o| {
+            by_person.add(strip(or_dash(field(o, "responsible_person"))), 1.0);
+        });
+        kpis.push(("rm_items".into(), int(n)));
         charts.push(("rm_by_person".into(), topn(by_person, 10)));
     }
     // --- Production done this month: total + top MCs ---
     {
-        let t = load(root, "prod-done-month.json");
-        let prod = rows_of(&t);
         let mut dones = Vec::new();
         let mut items = Vec::new();
-        for p in &prod {
-            let o = obj(p).unwrap_or_default();
-            let done = fnum(&field(&o, "done"));
+        let n = each_row(root, "prod-done-month.json", &["rows"], |o| {
+            let done = fnum(&field(o, "done"));
             dones.push(done);
             let v = round2(done);
-            items.push((field(&o, "mc_no"), J::Float(v), v));
-        }
+            items.push((field(o, "mc_no"), J::Float(v), v));
+        });
         // sum([]) is the int 0 in Python, so an empty month dumps as 0, not 0.0
-        kpis.push(("prod_done_total".into(), if prod.is_empty() { int(0) } else { J::Float(round2(py_sum(dones))) }));
-        kpis.push(("prod_mcs".into(), int(prod.len())));
+        kpis.push(("prod_done_total".into(), if n == 0 { int(0) } else { J::Float(round2(py_sum(dones))) }));
+        kpis.push(("prod_mcs".into(), int(n)));
         charts.push(("prod_top_mc".into(), top(items, 10)));
     }
     // --- Roster: by shift ---
     {
-        let t = load(root, "khg_roster.json");
-        let ros = rows_of(&t);
         let mut by_shift = Tally::default();
-        for r in &ros {
-            let o = obj(r).unwrap_or_default();
-            by_shift.add(or_dash(field(&o, "shift_code")), 1.0);
-        }
-        kpis.push(("roster_rows".into(), int(ros.len())));
+        let n = each_row(root, "khg_roster.json", &["rows"], |o| {
+            by_shift.add(or_dash(field(o, "shift_code")), 1.0);
+        });
+        kpis.push(("roster_rows".into(), int(n)));
         charts.push(("roster_by_shift".into(), topn(by_shift, 8)));
     }
     // --- Capacity by category (top) ---
     {
-        let t = load(root, "mss-category-capacity.json");
-        let cap = rows_of(&t);
-        let items = cap
-            .iter()
-            .map(|c| {
-                let o = obj(c).unwrap_or_default();
-                let v = fnum(&field(&o, "capacity_per_day"));
-                (J::Str(take_chars(&py_str(&or_dash(field(&o, "category"))), 30)), J::Float(v), v)
-            })
-            .collect();
+        let mut items = Vec::new();
+        each_row(root, "mss-category-capacity.json", &["rows"], |o| {
+            let v = fnum(&field(o, "capacity_per_day"));
+            items.push((J::Str(take_chars(&py_str(&or_dash(field(o, "category"))), 30)), J::Float(v), v));
+        });
         charts.push(("capacity_by_cat".into(), top(items, 10)));
     }
     // --- RM rate records count (a missing file fails the step, as in Python) ---
     {
-        let t = load(root, "date-wise-rm-rate.json")
-            .ok_or("FileNotFoundError: data/date-wise-rm-rate.json")?;
-        let o = parse(&t).and_then(obj).ok_or("date-wise-rm-rate.json is not a JSON object")?;
-        kpis.push(("rm_rate_records".into(), o.get("count").map(|v| to_j(v)).unwrap_or(int(0))));
+        let s = summarize(&root.join("data").join("date-wise-rm-rate.json"))
+            .ok_or("FileNotFoundError/JSONDecodeError: data/date-wise-rm-rate.json")?;
+        if !matches!(s, Sum::Obj { .. }) {
+            return Err("AttributeError: date-wise-rm-rate.json is not a JSON object".into());
+        }
+        kpis.push(("rm_rate_records".into(), s.field("count").map(Sum::scalar).unwrap_or(int(0))));
     }
 
     let out = J::Obj(vec![
