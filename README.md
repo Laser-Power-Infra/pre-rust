@@ -6,10 +6,14 @@ gives the same results:
 - **Same port and routes:** `8090`, with `GET /`, `GET /{table}?limit=&offset=`, `GET /load-splits`,
   `GET /ed-prod/sums`, and `GET|POST /api/scheduler/sfg-sync`, with the same `x-api-key` auth
   (503 if not set on the server, 401 for a bad key, 409 if a sync is already running).
-- **Same sync:** the same endpoints are pulled in the same order, the same `sfg.*` tables are
-  emptied and reloaded with `COPY`, and `sfg.sync_log` and `sfg.json_cache` get the same rows.
-  It writes the same `data/*.json`, `data/*.csv`, `tables_manifest.json`, `dashboard_data.json`
-  and `dashboard.html`.
+- **Same sync:** the same endpoints are pulled in the same order into the same `sfg.*` tables,
+  and `sfg.sync_log` and `sfg.json_cache` get the same rows. It writes the same `data/*.json`,
+  `data/*.csv`, `tables_manifest.json`, `dashboard_data.json` and `dashboard.html`.
+- **2-day history:** every data table has a `synced_at` column (one timestamp per sync run).
+  A sync appends its rows with `COPY` and then deletes rows older than 2 days. Tables are not
+  emptied any more. Columns are only ever added, never dropped.
+- **`GET /{table}`** returns the latest sync's rows (each with its `synced_at`). Add
+  `&synced_at=<a value from a row>` to read an older sync from the last 2 days.
 - **Same environment variables** (see `.env.example`): `DATABASE_URL`, `SFG_TOKEN`
   (or `super-auth-token` in `.env`), `SFG_SYNC_API_KEY`, `GOOGLE_SERVICE_ACCOUNT_EMAIL` and
   `GOOGLE_PRIVATE_KEY`.
@@ -37,8 +41,9 @@ Ofelia's `sfg-sync.sh` and other services need no change. Memory limit: 512m (it
 ## Known differences from Python
 - In CSVs, columns that appear only in later rows now come in first-seen order. Python's
   order for them was random on each run.
-- In `GET /sync_log` and `GET /json_cache`, timestamps use Postgres's ISO format.
-  `GET /` matches Python's format exactly.
+- In `GET /sync_log`, `GET /json_cache` and the `synced_at` field, timestamps use Postgres's
+  ISO format. `GET /` matches Python's format exactly.
+- Data rows carry an extra `synced_at` field.
 - FastAPI's `/docs`, `/redoc` and `/openapi.json` pages don't exist.
 - Every HTTP pull uses a 120s read timeout. Python used 30, 60, 90 or 120s per script.
 - No TLS to Postgres, which is fine on the docker network.

@@ -1,7 +1,8 @@
 //! api.py + schedular_function/router.py: same port (8090), same routes, same JSON.
 //!
 //!   GET  /                          list of tables (name, rows, last load, url)
-//!   GET  /{table}?limit=&offset=    rows of that table as a JSON array (streamed)
+//!   GET  /{table}?limit=&offset=    rows of the latest sync as a JSON array (streamed)
+//!                                   &synced_at=<value from a row> reads an older sync (kept 2 days)
 //!   GET  /load-splits, /ed-prod/sums   cached non-tabular JSON
 //!   GET  /api/scheduler/sfg-sync    credential probe only
 //!   POST /api/scheduler/sfg-sync    runs the full sync, returns the result
@@ -19,7 +20,7 @@ use axum::Router;
 use bytes::Bytes;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use futures_util::StreamExt;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ const API_KEY_ENV: &str = "SFG_SYNC_API_KEY";
 #[derive(Clone)]
 struct St {
     pool: Pool,
-    tables: Arc<Mutex<(Option<Instant>, HashSet<String>)>>,
+    tables: Arc<Mutex<(Option<Instant>, HashMap<String, bool>)>>,
     root: Arc<PathBuf>,
 }
 
@@ -60,7 +61,7 @@ pub async fn serve(root: PathBuf) -> Result<(), String> {
     let cfg: tokio_postgres::Config = url.parse().map_err(|e| format!("bad DATABASE_URL: {e}"))?;
     let mgr = Manager::from_config(cfg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
     let pool = Pool::builder(mgr).max_size(10).build().map_err(|e| e.to_string())?;
-    let st = St { pool, tables: Arc::new(Mutex::new((None, HashSet::new()))), root: Arc::new(root) };
+    let st = St { pool, tables: Arc::new(Mutex::new((None, HashMap::new()))), root: Arc::new(root) };
     let app = Router::new()
         .route("/", get(index))
         .route("/api/scheduler/sfg-sync", get(probe).post(run))
@@ -111,32 +112,44 @@ async fn index(State(s): State<St>) -> Response {
     }
 }
 
-/// Table names in the sfg schema, cached 60s so a refresh's new tables still appear.
-async fn has_table(s: &St, name: &str) -> Result<bool, String> {
+/// Table names in the sfg schema -> whether the table has `synced_at` (data tables do;
+/// sync_log/json_cache don't). Cached 60s so a refresh's new tables still appear.
+async fn table_info(s: &St, name: &str) -> Result<Option<bool>, String> {
     {
         let g = s.tables.lock().unwrap();
         if g.0.is_some_and(|t| t.elapsed() <= Duration::from_secs(60)) {
-            return Ok(g.1.contains(name));
+            return Ok(g.1.get(name).copied());
         }
     }
     let c = s.pool.get().await.map_err(|e| e.to_string())?;
     let rows = c
-        .query("SELECT table_name::text FROM information_schema.tables WHERE table_schema::text=$1::text", &[&SCHEMA])
+        .query(
+            "SELECT t.table_name::text, EXISTS (SELECT 1 FROM information_schema.columns c \
+                 WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name \
+                 AND c.column_name::text = 'synced_at') \
+             FROM information_schema.tables t WHERE t.table_schema::text=$1::text",
+            &[&SCHEMA],
+        )
         .await
         .map_err(|e| e.to_string())?;
-    let set: HashSet<String> = rows.iter().map(|r| r.get::<_, String>(0)).filter(|t| !HIDDEN.contains(&t.as_str())).collect();
-    let found = set.contains(name);
-    *s.tables.lock().unwrap() = (Some(Instant::now()), set);
+    let map: HashMap<String, bool> = rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)))
+        .filter(|(t, _)| !HIDDEN.contains(&t.as_str()))
+        .collect();
+    let found = map.get(name).copied();
+    *s.tables.lock().unwrap() = (Some(Instant::now()), map);
     Ok(found)
 }
 
 /// FastAPI's limit/offset validation, with its 422 error shape.
-fn paging(q: Option<&str>) -> Result<(i64, i64), Response> {
-    let (mut limit, mut offset) = (None, None);
+fn paging(q: Option<&str>) -> Result<(i64, i64, Option<String>), Response> {
+    let (mut limit, mut offset, mut synced_at) = (None, None, None);
     for (k, v) in form_urlencoded::parse(q.unwrap_or("").as_bytes()) {
         match &*k {
             "limit" => limit = Some(v.into_owned()),
             "offset" => offset = Some(v.into_owned()),
+            "synced_at" => synced_at = Some(v.into_owned()),
             _ => {}
         }
     }
@@ -170,30 +183,55 @@ fn paging(q: Option<&str>) -> Result<(i64, i64), Response> {
     };
     let l = check("limit", limit, 1000, 1, Some(100000));
     let o = check("offset", offset, 0, 0, None);
+    // An unencoded "+05:30" arrives as " 05:30"; put the plus back before parsing.
+    let synced_at = synced_at.map(|raw| {
+        let fixed = raw.trim().replace(' ', "+");
+        if chrono::DateTime::parse_from_rfc3339(&fixed).is_err() {
+            errs.push(J::Obj(vec![
+                ("type".into(), J::Str("datetime_parsing".into())),
+                ("loc".into(), J::Arr(vec![J::Str("query".into()), J::Str("synced_at".into())])),
+                ("msg".into(), J::Str("Input should be a valid datetime, e.g. 2026-12-11T12:00:00.123456+00:00".into())),
+                ("input".into(), J::Str(raw)),
+            ]));
+        }
+        fixed
+    });
     if errs.is_empty() {
-        Ok((l, o))
+        Ok((l, o, synced_at))
     } else {
         Err(json(422, dumps(&J::Obj(vec![("detail".into(), J::Arr(errs))]), None, false, COMPACT)))
     }
 }
 
 /// Rows of one table as a JSON array, streamed row by row (never the whole page in memory).
+/// Data tables return the latest sync unless ?synced_at= picks an older one.
 async fn table(State(s): State<St>, UrlPath(name): UrlPath<String>, RawQuery(qs): RawQuery) -> Response {
-    let (limit, offset) = match paging(qs.as_deref()) {
+    let (limit, offset, synced_at) = match paging(qs.as_deref()) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    match has_table(&s, &name).await {
-        Ok(true) => {}
-        Ok(false) => return detail(404, &format!("No such table: {name}")),
+    let versioned = match table_info(&s, &name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return detail(404, &format!("No such table: {name}")),
         Err(e) => return fail(e),
-    }
+    };
     let client = match s.pool.get().await {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let sql = format!("SELECT row_to_json(t)::text FROM (SELECT * FROM {}.{} LIMIT $1 OFFSET $2) t", q(SCHEMA), q(&name));
-    let params: Vec<&(dyn ToSql + Sync)> = vec![&limit, &offset];
+    let t = format!("{}.{}", q(SCHEMA), q(&name));
+    let filter = match (versioned, &synced_at) {
+        (false, _) => String::new(),
+        (true, Some(_)) => "WHERE synced_at = $3::text::timestamptz".into(),
+        (true, None) => format!("WHERE synced_at = (SELECT max(synced_at) FROM {t})"),
+    };
+    let sql = format!("SELECT row_to_json(t)::text FROM (SELECT * FROM {t} {filter} LIMIT $1 OFFSET $2) t");
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![&limit, &offset];
+    if versioned {
+        if let Some(ts) = &synced_at {
+            params.push(ts);
+        }
+    }
     let rows = match client.query_raw(&sql, params).await {
         Ok(r) => Box::pin(r),
         Err(e) => return fail(e),

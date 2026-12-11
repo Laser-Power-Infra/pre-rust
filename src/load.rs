@@ -48,9 +48,13 @@ pub fn q(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Every data table keeps this many days of syncs (rows tagged with `synced_at`).
+pub const WINDOW: &str = "2 days";
+
 /// CSV header -> unique, non-blank column names (order preserved).
+/// `synced_at` is reserved, so a source column with that name becomes `synced_at_2`.
 fn columns_of(header: &[String]) -> Vec<String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::from([("synced_at".to_string(), 1)]);
     header
         .iter()
         .enumerate()
@@ -73,7 +77,9 @@ fn columns_of(header: &[String]) -> Vec<String> {
         .collect()
 }
 
-async fn load_one(c: &mut Client, table: &str, e: &Entry, path: &Path, log: &mut Log) -> Result<u64, String> {
+/// Append this sync's rows (tagged `synced_at`), then drop rows older than WINDOW.
+/// The file is streamed into COPY in 64 KB chunks; the delete runs inside Postgres.
+async fn load_one(c: &mut Client, table: &str, e: &Entry, path: &Path, synced_at: &str, log: &mut Log) -> Result<u64, String> {
     let tx = c.transaction().await.map_err(es)?;
     let cols = columns_of(&e.header);
     if cols.is_empty() {
@@ -92,20 +98,30 @@ async fn load_one(c: &mut Client, table: &str, e: &Entry, path: &Path, log: &mut
         .iter()
         .map(|r| r.get(0))
         .collect();
-    // Recreate only when the schema drifted (keeps any manual indexes otherwise).
-    if existing != cols {
+    let t = format!("sfg.{}", q(table));
+    // synced_at defaults to this transaction's sync time, so COPY never has to send it.
+    let default = format!("ALTER TABLE {t} ALTER COLUMN synced_at SET DEFAULT current_setting('sfg.synced_at', true)::timestamptz; \
+                           CREATE INDEX ON {t} (synced_at);");
+    let mut ddl = String::new();
+    if existing.is_empty() {
         let defs: Vec<String> = cols.iter().map(|c| format!("{} text", q(c))).collect();
-        tx.batch_execute(&format!(
-            "DROP TABLE IF EXISTS sfg.{t}; CREATE TABLE sfg.{t} ({})",
-            defs.join(", "),
-            t = q(table)
-        ))
-        .await
-        .map_err(es)?;
+        ddl += &format!("CREATE TABLE {t} ({}, synced_at timestamptz); {default}", defs.join(", "));
+    } else {
+        // Tables from the old truncate-and-reload mirror: their rows get NULL synced_at
+        // and are removed below, once this sync's rows are in.
+        if !existing.iter().any(|c| c == "synced_at") {
+            ddl += &format!("ALTER TABLE {t} ADD COLUMN synced_at timestamptz; {default}");
+        }
+        // Columns are only ever added (never dropped), so older syncs keep their data.
+        for c in cols.iter().filter(|c| !existing.contains(c)) {
+            ddl += &format!("ALTER TABLE {t} ADD COLUMN {} text;", q(c));
+        }
     }
-    tx.batch_execute(&format!("TRUNCATE sfg.{}", q(table))).await.map_err(es)?;
+    ddl += &format!("SET LOCAL sfg.synced_at = '{synced_at}';");
+    tx.batch_execute(&ddl).await.map_err(es)?;
+    let collist: Vec<String> = cols.iter().map(|c| q(c)).collect();
     let sink = tx
-        .copy_in::<_, Bytes>(&format!("COPY sfg.{} FROM STDIN WITH (FORMAT csv, HEADER true)", q(table)))
+        .copy_in::<_, Bytes>(&format!("COPY {t} ({}) FROM STDIN WITH (FORMAT csv, HEADER true)", collist.join(", ")))
         .await
         .map_err(es)?;
     futures_util::pin_mut!(sink);
@@ -119,6 +135,11 @@ async fn load_one(c: &mut Client, table: &str, e: &Entry, path: &Path, log: &mut
         sink.send(Bytes::copy_from_slice(&buf[..n])).await.map_err(es)?;
     }
     let n = sink.finish().await.map_err(es)?;
+    tx.batch_execute(&format!(
+        "DELETE FROM {t} WHERE synced_at IS NULL OR synced_at < '{synced_at}'::timestamptz - interval '{WINDOW}'"
+    ))
+    .await
+    .map_err(es)?;
     tx.execute(
         "INSERT INTO sfg.sync_log(table_name, friendly_name, source_file, rows) VALUES ($1,$2,$3,$4)",
         &[&table, &e.name, &e.file, &(n as i32)],
@@ -140,6 +161,9 @@ pub async fn load_db(root: &Path, entries: &[Entry], log: &mut Log) -> Result<()
     )
     .await
     .map_err(es)?;
+    // One timestamp for the whole sync, so all tables of a run share it.
+    let synced_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    log.line(format!("synced_at = {synced_at} (keeping {WINDOW})"));
     let (mut ok, mut total) = (0, 0u64);
     for e in entries {
         let path = root.join("data").join(&e.file);
@@ -148,7 +172,7 @@ pub async fn load_db(root: &Path, entries: &[Entry], log: &mut Log) -> Result<()
             continue;
         }
         let table = ident(&e.file[..e.file.len() - 4]);
-        match load_one(&mut c, &table, e, &path, log).await {
+        match load_one(&mut c, &table, e, &path, &synced_at, log).await {
             Ok(n) => {
                 ok += 1;
                 total += n;
@@ -211,8 +235,8 @@ mod tests {
         assert_eq!(ident("stock-recon_counts"), "stock_recon_counts");
         assert_eq!(ident("--"), "t");
         assert_eq!(ident("Oracle_ABC 1"), "oracle_abc_1");
-        let h: Vec<String> = ["a", "", "a", " b ", "a"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(columns_of(&h), ["a", "col_1", "a_2", "b", "a_3"]);
+        let h: Vec<String> = ["a", "", "a", " b ", "a", "synced_at"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(columns_of(&h), ["a", "col_1", "a_2", "b", "a_3", "synced_at_2"]);
     }
     #[test]
     fn cache_keys_match_pull_all_files() {
