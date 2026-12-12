@@ -2,7 +2,8 @@
 //!
 //!   GET  /                          list of tables (name, rows, last load, url)
 //!   GET  /{table}?limit=&offset=    rows of the latest sync as a JSON array (streamed)
-//!                                   &synced_at=<value from a row> reads an older sync (kept 2 days)
+//!                                   &time=<datetime> reads the latest sync at or before it (kept 2 days;
+//!                                   no offset = IST), 404 if none
 //!   GET  /load-splits, /ed-prod/sums   cached non-tabular JSON
 //!   GET  /api/scheduler/sfg-sync    credential probe only
 //!   POST /api/scheduler/sfg-sync    runs the full sync, returns the result
@@ -144,12 +145,12 @@ async fn table_info(s: &St, name: &str) -> Result<Option<bool>, String> {
 
 /// FastAPI's limit/offset validation, with its 422 error shape.
 fn paging(q: Option<&str>) -> Result<(i64, i64, Option<String>), Response> {
-    let (mut limit, mut offset, mut synced_at) = (None, None, None);
+    let (mut limit, mut offset, mut time) = (None, None, None);
     for (k, v) in form_urlencoded::parse(q.unwrap_or("").as_bytes()) {
         match &*k {
             "limit" => limit = Some(v.into_owned()),
             "offset" => offset = Some(v.into_owned()),
-            "synced_at" => synced_at = Some(v.into_owned()),
+            "time" => time = Some(v.into_owned()),
             _ => {}
         }
     }
@@ -183,30 +184,43 @@ fn paging(q: Option<&str>) -> Result<(i64, i64, Option<String>), Response> {
     };
     let l = check("limit", limit, 1000, 1, Some(100000));
     let o = check("offset", offset, 0, 0, None);
-    // An unencoded "+05:30" arrives as " 05:30"; put the plus back before parsing.
-    let synced_at = synced_at.map(|raw| {
-        let fixed = raw.trim().replace(' ', "+");
-        if chrono::DateTime::parse_from_rfc3339(&fixed).is_err() {
+    let time = time.and_then(|raw| {
+        let t = parse_time(&raw);
+        if t.is_none() {
             errs.push(J::Obj(vec![
                 ("type".into(), J::Str("datetime_parsing".into())),
-                ("loc".into(), J::Arr(vec![J::Str("query".into()), J::Str("synced_at".into())])),
-                ("msg".into(), J::Str("Input should be a valid datetime, e.g. 2026-12-11T12:00:00.123456+00:00".into())),
+                ("loc".into(), J::Arr(vec![J::Str("query".into()), J::Str("time".into())])),
+                ("msg".into(), J::Str("Input should be a valid datetime, e.g. 2026-12-12T07:10 (IST) or 2026-12-12T07:10:00+05:30".into())),
                 ("input".into(), J::Str(raw)),
             ]));
         }
-        fixed
+        t
     });
     if errs.is_empty() {
-        Ok((l, o, synced_at))
+        Ok((l, o, time))
     } else {
         Err(json(422, dumps(&J::Obj(vec![("detail".into(), J::Arr(errs))]), None, false, COMPACT)))
     }
 }
 
+/// `time` as RFC 3339. Accepts an offset (an unencoded "+05:30" arrives as " 05:30") or none = IST.
+fn parse_time(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&raw.replace(' ', "+")) {
+        return Some(t.to_rfc3339());
+    }
+    let ist = chrono::FixedOffset::east_opt(5 * 3600 + 1800)?;
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"]
+        .iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(raw, f).ok())
+        .and_then(|n| n.and_local_timezone(ist).single())
+        .map(|t| t.to_rfc3339())
+}
+
 /// Rows of one table as a JSON array, streamed row by row (never the whole page in memory).
-/// Data tables return the latest sync unless ?synced_at= picks an older one.
+/// Data tables return the latest sync, or with ?time= the latest sync at or before it.
 async fn table(State(s): State<St>, UrlPath(name): UrlPath<String>, RawQuery(qs): RawQuery) -> Response {
-    let (limit, offset, synced_at) = match paging(qs.as_deref()) {
+    let (limit, offset, time) = match paging(qs.as_deref()) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -220,6 +234,20 @@ async fn table(State(s): State<St>, UrlPath(name): UrlPath<String>, RawQuery(qs)
         Err(e) => return fail(e),
     };
     let t = format!("{}.{}", q(SCHEMA), q(&name));
+    // Resolve ?time= to that sync's exact synced_at first, so "no sync that old" is a 404, not [].
+    let synced_at = match (versioned, &time) {
+        (true, Some(ts)) => {
+            let sql = format!("SELECT max(synced_at)::text FROM {t} WHERE synced_at <= $1::text::timestamptz");
+            match client.query_one(&sql, &[ts]).await {
+                Ok(r) => match r.get::<_, Option<String>>(0) {
+                    Some(v) => Some(v),
+                    None => return detail(404, &format!("No sync of {name} at or before {ts}")),
+                },
+                Err(e) => return fail(e),
+            }
+        }
+        _ => None,
+    };
     let filter = match (versioned, &synced_at) {
         (false, _) => String::new(),
         (true, Some(_)) => "WHERE synced_at = $3::text::timestamptz".into(),
@@ -301,5 +329,18 @@ async fn run(State(s): State<St>, h: HeaderMap) -> Response {
         Ok(Some(r)) => json(200, dumps(&r, None, false, COMPACT)),
         Ok(None) => err_body(409, &format!("Job \"{JOB}\" is already running.")),
         Err(e) => err_body(500, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time;
+    #[test]
+    fn time_param() {
+        assert_eq!(parse_time("2026-12-12T07:10").as_deref(), Some("2026-12-12T07:10:00+05:30"));
+        assert_eq!(parse_time("2026-12-12 07:10:30").as_deref(), Some("2026-12-12T07:10:30+05:30"));
+        assert_eq!(parse_time("2026-12-12T01:40:00Z").as_deref(), Some("2026-12-12T01:40:00+00:00"));
+        assert_eq!(parse_time("2026-12-12T07:10:00 05:30").as_deref(), Some("2026-12-12T07:10:00+05:30"));
+        assert_eq!(parse_time("yesterday"), None);
     }
 }

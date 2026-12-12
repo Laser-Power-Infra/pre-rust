@@ -48,6 +48,9 @@ pub fn q(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Oracle queries not pulled; their tables are dropped on the next load.
+pub const DROPPED: [&str; 2] = ["oracle_emp_punch_hist", "oracle_emp_allocation_hist"];
+
 /// Every data table keeps this many days of syncs (rows tagged with `synced_at`).
 pub const WINDOW: &str = "2 days";
 
@@ -161,6 +164,9 @@ pub async fn load_db(root: &Path, entries: &[Entry], log: &mut Log) -> Result<()
     )
     .await
     .map_err(es)?;
+    for t in DROPPED {
+        c.batch_execute(&format!("DROP TABLE IF EXISTS sfg.{t}")).await.map_err(es)?;
+    }
     // One timestamp for the whole sync, so all tables of a run share it.
     let synced_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     log.line(format!("synced_at = {synced_at} (keeping {WINDOW})"));

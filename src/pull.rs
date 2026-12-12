@@ -156,6 +156,9 @@ pub async fn pull_oracle(ctx: &mut Ctx) -> Result<(), String> {
             None, true, PY,
         );
         let qs = py_str(&qid);
+        if crate::load::DROPPED.contains(&crate::load::ident(&format!("oracle_{qs}")).as_str()) {
+            continue;
+        }
         let req = ctx.http.post(format!("{BASE}/oracle/execute"))
             .header("x-auth-token", &ctx.token)
             .header("Content-Type", "application/json")

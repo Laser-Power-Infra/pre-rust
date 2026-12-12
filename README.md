@@ -13,7 +13,9 @@ gives the same results:
   A sync appends its rows with `COPY` and then deletes rows older than 2 days. Tables are not
   emptied any more. Columns are only ever added, never dropped.
 - **`GET /{table}`** returns the latest sync's rows (each with its `synced_at`). Add
-  `&synced_at=<a value from a row>` to read an older sync from the last 2 days.
+  `&time=2026-12-12T07:10` (no offset = IST) for the latest sync at or before that time,
+  within the last 2 days; 404 if there is none. The Oracle queries emp_punch_hist and
+  emp_allocation_hist are not synced, and their tables are dropped.
 - **Same environment variables** (see `.env.example`): `DATABASE_URL`, `SFG_TOKEN`
   (or `super-auth-token` in `.env`), `SFG_SYNC_API_KEY`, `GOOGLE_SERVICE_ACCOUNT_EMAIL` and
   `GOOGLE_PRIVATE_KEY`.
